@@ -3,6 +3,12 @@
 All notable changes to Mirunema Android (`com.lk21.cinema`) are documented here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1.0] - 2026-12-20
+
+### Added
+- **In-app update checker & installer (`AppUpdater.kt`, `ApkFileProvider.kt`):** Check GitHub Releases directly from Settings, download the latest APK with progress bar and cancel button, and launch the Android package installer without opening a browser.
+- **Dynamic version labels:** Settings header, updater row, About row, and footnote now read `versionName` from `PackageInfo`.
+
 ## [2.0.0] - 2026-12-20
 
 ### Added
