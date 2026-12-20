@@ -12,12 +12,16 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
 class SettingsActivity : Activity() {
     private lateinit var cacheValueView: TextView
+    private var checkingUpdate = false
+    private var activeDownload: AppUpdater.DownloadHandle? = null
+    private var pendingInstallFile: java.io.File? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -29,6 +33,21 @@ class SettingsActivity : Activity() {
         if (::cacheValueView.isInitialized) {
             cacheValueView.text = formatBytes(PosterLoader.cacheSizeBytes(this))
         }
+        val pending = pendingInstallFile
+        if (pending != null && pending.isFile && packageManager.canRequestPackageInstalls()) {
+            pendingInstallFile = null
+            try {
+                AppUpdater.installApk(this, pending)
+            } catch (e: Exception) {
+                Toast.makeText(this, "Install failed: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        activeDownload?.cancel()
+        activeDownload = null
+        super.onDestroy()
     }
 
     private fun dp(v: Int): Int = UiStyle.dp(this, v)
@@ -73,8 +92,9 @@ class SettingsActivity : Activity() {
             typeface = UiStyle.fontDisplayBold(this@SettingsActivity)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val verName = AppUpdater.currentVersion(this)
         val verPill = TextView(this).apply {
-            text = "Mirunema v2.0"
+            text = "Mirunema v$verName"
             setTextColor(Color.parseColor(UiStyle.ACCENT_BRIGHT))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = UiStyle.fontMono(this@SettingsActivity, bold = true)
@@ -283,14 +303,27 @@ class SettingsActivity : Activity() {
             }
             addDivider(box)
 
-            addValueRow(box, "About & Documentation", "Gestures guide, engine specs & credits", "v2.0", true) {
+            addValueRow(
+                box,
+                "Check for Updates",
+                "Download & install latest release in-app",
+                "v$verName",
+                true
+            ) { v ->
+                if (!checkingUpdate) {
+                    runUpdateCheck(v)
+                }
+            }
+            addDivider(box)
+
+            addValueRow(box, "About & Documentation", "Gestures guide, engine specs & credits", "v$verName", true) {
                 startActivity(Intent(this, AboutActivity::class.java))
             }
         }
 
         // Footnote
         val footnote = TextView(this).apply {
-            text = "Mirunema v2.0"
+            text = "Mirunema v$verName"
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor(UiStyle.INK_2))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -459,6 +492,127 @@ class SettingsActivity : Activity() {
                 })
             }
         }
+    }
+
+    private fun runUpdateCheck(statusView: TextView) {
+        val currentVer = AppUpdater.currentVersion(this)
+        checkingUpdate = true
+        statusView.text = "Checking..."
+        AppUpdater.checkForUpdate(this) { result ->
+            if (isFinishing || isDestroyed) return@checkForUpdate
+            checkingUpdate = false
+            result.onSuccess { info ->
+                if (info.isNewer) {
+                    statusView.text = "v${info.version}"
+                    showUpdateAvailableDialog(info, statusView)
+                } else {
+                    statusView.text = "Up to date"
+                    Toast.makeText(this, "Mirunema v$currentVer is up to date", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { err ->
+                statusView.text = "v$currentVer"
+                Toast.makeText(
+                    this,
+                    err.message ?: "Failed to check for updates",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun showUpdateAvailableDialog(info: AppUpdater.ReleaseInfo, statusView: TextView) {
+        val sizeText = if (info.sizeBytes > 0L) " (${formatBytes(info.sizeBytes)})" else ""
+        val notes = info.notes.ifBlank { "New release available." }
+        AlertDialog.Builder(this)
+            .setTitle("Update available: v${info.version}$sizeText")
+            .setMessage(notes)
+            .setPositiveButton("Download & Install") { _, _ ->
+                startInAppDownload(info, statusView)
+            }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    private fun startInAppDownload(info: AppUpdater.ReleaseInfo, statusView: TextView) {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(20), dp(8))
+        }
+        val msgView = TextView(this).apply {
+            text = "Preparing download..."
+            setTextColor(Color.parseColor(UiStyle.INK))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = UiStyle.fontBody(this@SettingsActivity)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            max = 100
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        wrap.addView(msgView)
+        wrap.addView(bar)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Downloading v${info.version}")
+            .setView(wrap)
+            .setCancelable(false)
+            .setNegativeButton("Cancel") { d, _ ->
+                activeDownload?.cancel()
+                activeDownload = null
+                d.dismiss()
+            }
+            .show()
+
+        statusView.text = "Downloading..."
+        activeDownload = AppUpdater.downloadApk(
+            this,
+            info,
+            onProgress = { dl, total ->
+                if (isFinishing || isDestroyed) return@downloadApk
+                if (total > 0L) {
+                    bar.isIndeterminate = false
+                    val pct = ((dl * 100L) / total).toInt().coerceIn(0, 100)
+                    bar.progress = pct
+                    msgView.text = "${formatBytes(dl)} / ${formatBytes(total)} ($pct%)"
+                } else {
+                    bar.isIndeterminate = true
+                    msgView.text = "Downloaded ${formatBytes(dl)}"
+                }
+            },
+            onComplete = { res ->
+                activeDownload = null
+                if (isFinishing || isDestroyed) return@downloadApk
+                if (dlg.isShowing) dlg.dismiss()
+                res.onSuccess { file ->
+                    statusView.text = "Install v${info.version}"
+                    try {
+                        val started = AppUpdater.installApk(this, file)
+                        if (!started) {
+                            pendingInstallFile = file
+                            Toast.makeText(
+                                this,
+                                "Allow installs from Mirunema to continue",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "Install failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }.onFailure { err ->
+                    statusView.text = "v${info.version}"
+                    val msg = if (err is InterruptedException) "Download cancelled"
+                    else (err.message ?: "Download failed")
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
     }
 
     private fun showChoiceDialog(
